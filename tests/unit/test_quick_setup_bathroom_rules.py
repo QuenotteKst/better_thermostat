@@ -13,7 +13,7 @@ from custom_components.better_thermostat.config_flow import (
     _AdvancedContext,
     _bound_sensor_errors,
     _build_advanced_fields,
-    _valve_only_errors,
+    _direct_valve_errors,
 )
 from custom_components.better_thermostat.utils.calibration.modes import (
     CalibrationMode,
@@ -170,7 +170,7 @@ def test_every_result_passes_the_bound_sensor_and_valve_only_validators(
     context = _context(facts)
 
     assert _bound_sensor_errors(context, draft) == {}
-    assert _valve_only_errors(context, draft) == {}
+    assert _direct_valve_errors(context, draft) == {}
 
 
 @given(room=rooms, facts=trv_facts)
