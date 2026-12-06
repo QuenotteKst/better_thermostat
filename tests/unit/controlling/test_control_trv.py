@@ -55,10 +55,12 @@ from custom_components.better_thermostat.utils.controlling import (
     SETPOINT_RETRY_BACKOFF_MAX_S,
     SETPOINT_UNAPPLIED_WRITES_LIMIT,
     TaskManager,
+    ValveReadback,
     _held_report_control_inputs,
     _mode_switched_during_cycle,
     _schedule_budget_retry,
     _setpoint_turned_during_cycle,
+    _valve_position_before_pause,
     check_calibration,
     check_target_temperature,
     compute_control_cycle,
@@ -1446,6 +1448,34 @@ class TestControlTrvAvailablePath:
             # set_hvac_mode should be called with OFF
             mock_set_hvac.assert_called_once()
             assert mock_set_hvac.call_args[0][2] == HVACMode.OFF
+
+    @pytest.mark.asyncio
+    async def test_regulation_pause_parks_no_off_trv_at_minimum(self):
+        """The pause parks a device without OFF without running calibration."""
+        mock_self = _make_mock_self(
+            trv_state=HVACMode.HEAT,
+            trv_attrs={"temperature": 20.0},
+            regulation_paused=True,
+            real_trvs={"climate.trv1": _default_trv_config(hvac_modes=[HVACMode.HEAT])},
+        )
+        with (
+            patch(_PATCHES["convert_outbound_states"]) as mock_convert,
+            patch(_PATCHES["set_temperature"], autospec=True) as mock_set_temperature,
+            patch(
+                _PATCHES["override_set_hvac_mode"], autospec=True, return_value=False
+            ),
+            patch(
+                _PATCHES["override_set_temperature"], autospec=True, return_value=False
+            ),
+            patch(_PATCHES["set_hvac_mode"], autospec=True) as mock_set_hvac,
+            patch("asyncio.sleep", new=AsyncMock()),
+        ):
+            await control_trv(mock_self, "climate.trv1")
+
+        mock_convert.assert_not_called()
+        mock_set_temperature.assert_awaited_once()
+        assert mock_set_temperature.call_args[0][2] == 5.0
+        mock_set_hvac.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_off_mode_sends_min_temperature_when_off_requested(self):
@@ -5973,6 +6003,126 @@ class TestUnappliedSetpointRun:
         mock_self.devices_errors = ["climate.other"]
 
         assert get_device_errors(mock_self) == ["climate.other", self.HEAD]
+
+
+@pytest.mark.asyncio
+async def test_a_cycle_decided_before_the_pause_writes_nothing():
+    """A pause that starts after the cycle was decided stops its TRV writes."""
+    mock_self = _make_mock_self(
+        trv_state=HVACMode.HEAT, trv_attrs={"temperature": 20.0}
+    )
+    cycle = compute_control_cycle(mock_self)
+    mock_self.regulation_paused = True
+    with (
+        patch(_PATCHES["set_hvac_mode"], autospec=True) as mock_set_hvac,
+        patch(_PATCHES["set_temperature"], autospec=True) as mock_set_temperature,
+        patch(_PATCHES["override_set_hvac_mode"], autospec=True, return_value=False),
+        patch(_PATCHES["override_set_temperature"], autospec=True, return_value=False),
+        patch("asyncio.sleep", new=AsyncMock()),
+    ):
+        result = await control_trv(mock_self, "climate.trv1", cycle=cycle)
+
+    assert result is True
+    mock_set_hvac.assert_not_awaited()
+    mock_set_temperature.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("valve_settings", "still_captured"),
+    [({"valve_percent": 50, "apply_valve": True}, False), (None, True)],
+    ids=["valve_computed_now", "nothing_to_restore_with"],
+)
+async def test_a_resumed_cycle_settles_the_captured_pause_opening(
+    valve_settings, still_captured
+):
+    """A captured pre-pause opening is dropped once the controller drives the valve."""
+    mock_self = _make_mock_self(
+        trv_state=HVACMode.HEAT, trv_attrs={"temperature": 20.0}
+    )
+    trv = mock_self.real_trvs["climate.trv1"]
+    trv.pause_valve_restore_captured = True
+    trv.pause_valve_restore_percent = 60.0
+    cycle = compute_control_cycle(mock_self)
+    with (
+        patch(f"{_CTRL}._get_valve_control", return_value=(valve_settings, "test")),
+        patch(f"{_CTRL}.valve_channel_available", return_value=False),
+        patch(_PATCHES["set_hvac_mode"], autospec=True),
+        patch(_PATCHES["set_temperature"], autospec=True),
+        patch(_PATCHES["override_set_hvac_mode"], autospec=True, return_value=False),
+        patch(_PATCHES["override_set_temperature"], autospec=True, return_value=False),
+        patch("asyncio.sleep", new=AsyncMock()),
+    ):
+        await control_trv(mock_self, "climate.trv1", cycle=cycle)
+
+    assert trv.pause_valve_restore_captured is still_captured
+
+
+@pytest.mark.asyncio
+async def test_a_pause_that_starts_before_the_valve_write_stops_it():
+    """A pause arriving while the write budget is taken leaves the valve alone."""
+    mock_self = _make_mock_self(
+        trv_state=HVACMode.HEAT, trv_attrs={"temperature": 20.0}
+    )
+    cycle = compute_control_cycle(mock_self)
+
+    def take_budget(*args, **kwargs):
+        mock_self.regulation_paused = True
+        return True
+
+    with (
+        patch(
+            f"{_CTRL}._get_valve_control",
+            return_value=({"valve_percent": 50, "apply_valve": True}, "test"),
+        ),
+        patch(f"{_CTRL}.valve_channel_available", return_value=True),
+        patch(f"{_CTRL}._valve_repeat_readback", return_value=ValveReadback.DIVERGED),
+        patch(f"{_CTRL}._valve_refusal_wait_remaining", return_value=0),
+        patch(f"{_CTRL}._consume_budget", side_effect=take_budget),
+        patch(
+            _PATCHES["set_valve"], autospec=True, return_value=True
+        ) as mock_set_valve,
+        patch(_PATCHES["set_hvac_mode"], autospec=True),
+        patch(_PATCHES["set_temperature"], autospec=True),
+        patch(_PATCHES["override_set_hvac_mode"], autospec=True, return_value=False),
+        patch(_PATCHES["override_set_temperature"], autospec=True, return_value=False),
+        patch("asyncio.sleep", new=AsyncMock()),
+    ):
+        result = await control_trv(mock_self, "climate.trv1", cycle=cycle)
+
+    assert result is True
+    mock_set_valve.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("entity", "state", "last_percent", "expected"),
+    [
+        (None, None, 60.0, 60.0),
+        (None, None, None, None),
+        ("number.valve", State("number.valve", "40"), None, 40.0),
+        ("number.valve", State("number.valve", "unavailable"), 25.0, 25.0),
+        ("number.valve", State("number.valve", "not_a_number"), 25.0, 25.0),
+    ],
+    ids=[
+        "last_command",
+        "nothing_known",
+        "valve_entity",
+        "entity_not_live",
+        "entity_not_a_number",
+    ],
+)
+def test_valve_position_before_pause(entity, state, last_percent, expected):
+    """The opening to restore comes from the valve entity, else the last command."""
+    mock_self = ThermostatStandIn()
+    mock_self.hass.states.get.return_value = state
+    trv = trv_record(
+        entity_id="climate.trv1",
+        valve_position_entity=entity,
+        valve_position_writable=entity is not None,
+        last_valve_percent=last_percent,
+    )
+
+    assert _valve_position_before_pause(mock_self, trv) == expected
 
 
 def test_a_target_offset_change_is_a_changed_control_input():

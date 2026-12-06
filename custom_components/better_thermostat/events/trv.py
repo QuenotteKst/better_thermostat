@@ -1035,6 +1035,7 @@ async def trigger_trv_change(
                     trv.withdrawn_hvac_mode = None
             if (
                 not child_lock
+                and not self.regulation_paused
                 and not _withdrawn_command_landed
                 and trv.system_mode_received is True
                 and trv.last_hvac_mode != _org_trv_state.state
@@ -1192,8 +1193,12 @@ async def trigger_trv_change(
         _raw_heating_setpoint = _setpoint.raw
         _new_heating_setpoint = _setpoint.value
         _is_echo = _setpoint.is_echo
-        _accept_user_setpoint = not held_state and accepts_user_setpoint(
-            trv, is_echo=_is_echo, child_lock=child_lock, was_off=_was_off
+        _accept_user_setpoint = (
+            not held_state
+            and not self.regulation_paused
+            and accepts_user_setpoint(
+                trv, is_echo=_is_echo, child_lock=child_lock, was_off=_was_off
+            )
         )
         if _was_off and trv.hvac_mode != HVACMode.OFF and not _is_echo:
             # The report that switches the device on shows the setpoint it
@@ -1334,6 +1339,12 @@ async def trigger_trv_change(
                     # PRESET_NONE it is recorded as the manual temperature.
                     self._record_manual_targets(heating=True, cooling=False)
 
+            _main_change = True
+        elif (
+            self.regulation_paused
+            and not _is_echo
+            and _raw_heating_setpoint != _old_heating_setpoint
+        ):
             _main_change = True
         elif (
             child_lock
